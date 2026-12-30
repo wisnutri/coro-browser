@@ -1,0 +1,63 @@
+# One part of the browser build. GitHub stops a job after 6 hours, so build.yml
+# runs this many times, and each run continues where the last one stopped.
+name: stage
+on:
+  workflow_call:
+    inputs:
+      first:
+        type: boolean
+        default: false
+      finished:
+        type: string
+        default: 'false'
+    outputs:
+      finished:
+        value: ${{ jobs.stage.outputs.finished }}
+
+jobs:
+  stage:
+    runs-on: windows-2022
+    outputs:
+      finished: ${{ steps.stage.outputs.finished }}
+    steps:
+      - name: Get our files
+        if: inputs.finished != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ours
+          persist-credentials: false
+      - name: Read the upstream version
+        if: inputs.finished != 'true'
+        id: upstream
+        shell: bash
+        run: echo "commit=$(tr -d '\r\n' < ours/upstream.txt)" >> "$GITHUB_OUTPUT"
+      - name: Keep our files aside
+        if: inputs.finished != 'true'
+        shell: bash
+        run: mv ours "$RUNNER_TEMP/ours"
+      - name: Get ungoogled-chromium-windows
+        if: inputs.finished != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ungoogled-software/ungoogled-chromium-windows
+          ref: ${{ steps.upstream.outputs.commit }}
+          submodules: recursive
+          persist-credentials: false
+      - name: Add our patches
+        if: inputs.finished != 'true'
+        shell: bash
+        run: python "$RUNNER_TEMP/ours/scripts/apply.py" .
+      - name: Prepare
+        if: inputs.finished != 'true'
+        uses: ./.github/actions/prepare
+      - name: Build
+        if: inputs.finished != 'true'
+        id: build
+        uses: ./.github/actions/stage
+        with:
+          finished: false
+          from_artifact: ${{ !inputs.first }}
+      - name: Report
+        id: stage
+        shell: bash
+        run: echo "finished=${{ inputs.finished == 'true' || steps.build.outputs.finished == 'true' }}" >> "$GITHUB_OUTPUT"

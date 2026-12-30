@@ -1,0 +1,273 @@
+# Only open the web sites in the --allowed-sites switch.
+# The check is in the network service, so it covers pages, frames, scripts,
+# redirects, WebSockets, WebTransport and extensions. Without the switch, every
+# web request is blocked. The error page gets a button that copies the link.
+
+diff --git a/components/error_page_strings.grdp b/components/error_page_strings.grdp
+index a695329..7c3a20e 100644
+--- a/components/error_page_strings.grdp
++++ b/components/error_page_strings.grdp
+@@ -260,7 +260,7 @@
+     This page has been blocked by an extension
+   </message>
+   <message name="IDS_ERRORPAGES_SUMMARY_BLOCKED_BY_ADMINISTRATOR" desc="Summary in the error page when an administrator policy blocks a request.">
+-    Your organization doesn’t allow you to view this site
++    This browser only opens Google services and Claude. To open this page in another browser, copy its link.
+   </message>
+ 
+   <message name="IDS_ERRORPAGES_SUMMARY_BLOCKED_BY_SECURITY" desc="Summary in the error page when the request has been blocked because of some security configuration of the site.">
+diff --git a/components/neterror/resources/neterror.ts b/components/neterror/resources/neterror.ts
+index c638ccd..c2c0141 100644
+--- a/components/neterror/resources/neterror.ts
++++ b/components/neterror/resources/neterror.ts
+@@ -266,6 +266,19 @@ function updateInitialInstruction(data: TemplateData) {
+   }
+ }
+ 
++// The address of an error page is the address that failed to load.
++function copyLinkClick(e: Event) {
++  const button = e.currentTarget as HTMLButtonElement;
++  const onCopy = (event: ClipboardEvent) => {
++    event.preventDefault();
++    event.clipboardData!.setData('text/plain', document.URL);
++    button.textContent = 'Link copied';
++  };
++  document.addEventListener('copy', onCopy);
++  document.execCommand('copy');
++  document.removeEventListener('copy', onCopy);
++}
++
+ function onDocumentLoad() {
+   const data = window.loadTimeDataRaw as TemplateData;
+   updateInitialInstruction(data);
+@@ -347,6 +360,12 @@ function getHtml(data: TemplateData, showingDetails: boolean) {
+             </button>
+           ` : ''}
+         </div>
++        ${data.errorCode === 'ERR_BLOCKED_BY_ADMINISTRATOR' ? html`
++          <button id="copy-link-button" class="blue-button text-button"
++              @click="${copyLinkClick}">
++            Copy link
++          </button>
++        ` : ''}
+         ${shouldShowDetailsButton(data) ? html`
+           <button id="details-button" class="secondary-button text-button
+               small-link ${getDetailsButtonCssClass(data)}"
+diff --git a/content/browser/service_host/utility_process_host.cc b/content/browser/service_host/utility_process_host.cc
+index 208cea4..f28bf43 100644
+--- a/content/browser/service_host/utility_process_host.cc
++++ b/content/browser/service_host/utility_process_host.cc
+@@ -409,6 +409,7 @@ bool UtilityProcessHost::StartProcess() {
+       network::switches::kForceEffectiveConnectionType,
+       network::switches::kHostResolverRules,
+       network::switches::kHostRules,
++      network::switches::kAllowedSites,
+       network::switches::kIgnoreBadMessageForTesting,
+       network::switches::kIgnoreCertificateErrorsSPKIList,
+       network::switches::kTestThirdPartyCookiePhaseout,
+diff --git a/services/network/BUILD.gn b/services/network/BUILD.gn
+index ebc6e17..a9769c1 100644
+--- a/services/network/BUILD.gn
++++ b/services/network/BUILD.gn
+@@ -120,6 +120,7 @@ component("network_service") {
+     "network_service_network_delegate.h",
+     "network_service_proxy_delegate.cc",
+     "network_service_proxy_delegate.h",
++    "site_filter.h",
+     "oblivious_http_request_handler.cc",
+     "oblivious_http_request_handler.h",
+     "observer_wrapper.h",
+diff --git a/services/network/network_context.cc b/services/network/network_context.cc
+index 512fd63..bf25e17 100644
+--- a/services/network/network_context.cc
++++ b/services/network/network_context.cc
+@@ -2645,6 +2645,13 @@ void NetworkContext::CreateWebTransport(
+         net::WebTransportError(net::ERR_NETWORK_ACCESS_REVOKED));
+     return;
+   }
++  if (!IsSiteAllowed(url, /*opens_page=*/false)) {
++    mojo::Remote<mojom::WebTransportHandshakeClient> remote_handshake_client(
++        std::move(pending_handshake_client));
++    remote_handshake_client->OnHandshakeFailed(
++        net::WebTransportError(net::ERR_BLOCKED_BY_ADMINISTRATOR));
++    return;
++  }
+   if (throttling_profile_id) {
+     auto* interceptor = ThrottlingController::GetInterceptorForProfile(
+         *throttling_profile_id, url);
+@@ -3029,6 +3036,10 @@ void NetworkContext::PreconnectSockets(
+     return;
+   }
+ 
++  if (!IsSiteAllowed(url, /*opens_page=*/false)) {
++    return;
++  }
++
+   // Preconnect is disallowed if network access is disabled for the
+   // network_restrictions_id.
+   if (!IsNetworkForNetworkRestrictionsIdAndUrlAllowed(
+diff --git a/services/network/network_service_network_delegate.cc b/services/network/network_service_network_delegate.cc
+index 2992adc..5d6a0f9 100644
+--- a/services/network/network_service_network_delegate.cc
++++ b/services/network/network_service_network_delegate.cc
+@@ -8,9 +8,11 @@
+ #include <optional>
+ #include <string>
+ 
++#include "base/command_line.h"
+ #include "base/debug/crash_logging.h"
+ #include "base/debug/dump_without_crashing.h"
+ #include "base/functional/bind.h"
++#include "base/no_destructor.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/types/optional_ref.h"
+ #include "base/types/optional_util.h"
+@@ -32,7 +34,9 @@
+ #include "services/network/network_service_proxy_delegate.h"
+ #include "services/network/pending_callback_chain.h"
+ #include "services/network/public/cpp/features.h"
++#include "services/network/public/cpp/network_switches.h"
+ #include "services/network/public/cpp/referrer_sanitizer.h"
++#include "services/network/site_filter.h"
+ #include "services/network/url_loader.h"
+ #include "services/network/url_loader_util.h"
+ #include "url/gurl.h"
+@@ -53,6 +57,13 @@ base::optional_ref<const network::PermissionsPolicy> GetPermissionsPolicy(
+ }
+ }  // namespace
+ 
++bool IsSiteAllowed(const GURL& url, bool opens_page) {
++  static const base::NoDestructor<SiteFilter> filter(
++      base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++          switches::kAllowedSites));
++  return filter->Allows(url.host(), opens_page);
++}
++
+ NetworkServiceNetworkDelegate::NetworkServiceNetworkDelegate(
+     bool enable_referrers,
+     bool validate_referrer_policy_on_initial_request,
+@@ -106,6 +117,12 @@ int NetworkServiceNetworkDelegate::OnBeforeURLRequest(
+     effective_url = &request->url();
+   }
+ 
++  // Every HTTP and WebSocket request passes here, and so does every redirect.
++  if (!IsSiteAllowed(*effective_url, request->load_flags() &
++                                         net::LOAD_MAIN_FRAME_DEPRECATED)) {
++    return net::ERR_BLOCKED_BY_ADMINISTRATOR;
++  }
++
+   MaybeTruncateReferrer(request, *effective_url);
+ 
+   NetworkService* network_service = network_context_->network_service();
+diff --git a/services/network/network_service_network_delegate.h b/services/network/network_service_network_delegate.h
+index 883138b..ac4fe18 100644
+--- a/services/network/network_service_network_delegate.h
++++ b/services/network/network_service_network_delegate.h
+@@ -25,6 +25,10 @@ class CookieInclusionStatus;
+ 
+ namespace network {
+ 
++// Returns whether the site filter allows a request to `url`. `opens_page` is true
++// when the request opens the URL in a tab.
++bool IsSiteAllowed(const GURL& url, bool opens_page);
++
+ // TODO(mmenke):  Look into merging this with URLLoader, and removing the
+ // NetworkDelegate interface.
+ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkServiceNetworkDelegate
+diff --git a/services/network/public/cpp/network_switches.cc b/services/network/public/cpp/network_switches.cc
+index 4b65bff..f471cc9 100644
+--- a/services/network/public/cpp/network_switches.cc
++++ b/services/network/public/cpp/network_switches.cc
+@@ -21,6 +21,10 @@ const char kHostResolverRules[] = "host-resolver-rules";
+ // TODO(crbug.com/40070729): consider removing in some future release.
+ const char kHostRules[] = "host-rules";
+ 
++// The only web sites that can be reached. See services/network/site_filter.h.
++// Without this switch, every web request is blocked.
++const char kAllowedSites[] = "allowed-sites";
++
+ // A set of public key hashes for which to ignore certificate-related errors.
+ //
+ // If the certificate chain presented by the server does not validate, and one
+diff --git a/services/network/public/cpp/network_switches.h b/services/network/public/cpp/network_switches.h
+index b490566..485f2d5 100644
+--- a/services/network/public/cpp/network_switches.h
++++ b/services/network/public/cpp/network_switches.h
+@@ -21,6 +21,8 @@ extern const char kHostResolverRules[];
+ COMPONENT_EXPORT(NETWORK_CPP_FLAGS_AND_SWITCHES)
+ extern const char kHostRules[];
+ COMPONENT_EXPORT(NETWORK_CPP_FLAGS_AND_SWITCHES)
++extern const char kAllowedSites[];
++COMPONENT_EXPORT(NETWORK_CPP_FLAGS_AND_SWITCHES)
+ extern const char kIgnoreCertificateErrorsSPKIList[];
+ COMPONENT_EXPORT(NETWORK_CPP_FLAGS_AND_SWITCHES)
+ extern const char kNetLogCaptureMode[];
+diff --git a/services/network/site_filter.h b/services/network/site_filter.h
+new file mode 100644
+index 0000000..f122dae
+--- /dev/null
++++ b/services/network/site_filter.h
+@@ -0,0 +1,63 @@
++// Copyright 2026 The Portable Browser Authors
++// Limits the browser to a fixed list of web sites.
++
++#ifndef SERVICES_NETWORK_SITE_FILTER_H_
++#define SERVICES_NETWORK_SITE_FILTER_H_
++
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace network {
++
++// The list is separated by commas. An entry covers the host and all of its
++// subdomains. An entry that starts with "+" can only be loaded by pages, and
++// can't be opened as a page itself. An empty list blocks everything.
++class SiteFilter {
++ public:
++  explicit SiteFilter(std::string_view list) {
++    while (!list.empty()) {
++      const size_t comma = list.find(',');
++      std::string_view entry = list.substr(0, comma);
++      list = comma == std::string_view::npos ? std::string_view()
++                                             : list.substr(comma + 1);
++      const bool inside_only = entry.starts_with('+');
++      if (inside_only) {
++        entry.remove_prefix(1);
++      }
++      if (!entry.empty()) {
++        (inside_only ? inside_only_ : full_).emplace_back(entry);
++      }
++    }
++  }
++
++  // `host` must be lower case, as GURL provides it.
++  bool Allows(std::string_view host, bool opens_page) const {
++    return Matches(full_, host) || (!opens_page && Matches(inside_only_, host));
++  }
++
++ private:
++  static bool Matches(const std::vector<std::string>& sites,
++                      std::string_view host) {
++    if (host.ends_with('.')) {
++      host.remove_suffix(1);
++    }
++    for (const std::string& site : sites) {
++      if (host == site) {
++        return true;
++      }
++      if (host.size() > site.size() && host.ends_with(site) &&
++          host.substr(0, host.size() - site.size()).ends_with('.')) {
++        return true;
++      }
++    }
++    return false;
++  }
++
++  std::vector<std::string> full_;
++  std::vector<std::string> inside_only_;
++};
++
++}  // namespace network
++
++#endif  // SERVICES_NETWORK_SITE_FILTER_H_

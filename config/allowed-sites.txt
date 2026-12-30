@@ -1,0 +1,38 @@
+# Web sites that this browser can reach. Everything else is blocked.
+#
+# One site per line. A site includes all of its subdomains, so google.com also
+# covers mail.google.com. Start a line with + for a site that pages may load
+# parts from, but that can't be opened as a page itself.
+#
+# Close and start the browser again after a change.
+
+# Google and Gemini
+google.com
+google.co.id
+youtube.com
+googleusercontent.com
+withgoogle.com
++gstatic.com
++googleapis.com
++ggpht.com
++ytimg.com
++googlevideo.com
++youtube-nocookie.com
++recaptcha.net
++gvt1.com
++gvt2.com
++usercontent.goog
+
+# Claude
+claude.ai
+claude.com
+anthropic.com
++claudeusercontent.com
++claudemcpcontent.com
+
+# Used by Claude for the human check, artifacts and payments
++challenges.cloudflare.com
++hcaptcha.com
++cdnjs.cloudflare.com
++cdn.jsdelivr.net
++js.stripe.com

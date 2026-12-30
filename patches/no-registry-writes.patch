@@ -1,0 +1,383 @@
+# Stop Chromium from writing to the Windows registry.
+# Reads still work. The two files that wrap the registry API are the only
+# places that wrote to it. DLL injection protection no longer needs a beacon.
+
+diff --git a/base/win/registry.cc b/base/win/registry.cc
+index 32ad95880..cc07db823 100644
+--- a/base/win/registry.cc
++++ b/base/win/registry.cc
+@@ -6,7 +6,6 @@
+ 
+ #include <windows.h>
+ 
+-#include <ntstatus.h>
+ #include <stddef.h>
+ 
+ #include <algorithm>
+@@ -29,8 +28,6 @@
+ #include "base/win/scoped_handle.h"
+ #include "base/win/shlwapi.h"
+ 
+-extern "C" NTSTATUS WINAPI NtDeleteKey(IN HANDLE KeyHandle);
+-
+ namespace base::win {
+ 
+ namespace {
+@@ -52,6 +49,19 @@ constexpr REGSAM kWow64AccessMask = KEY_WOW64_32KEY | KEY_WOW64_64KEY;
+ 
+ constexpr DWORD kInvalidIterValue = static_cast<DWORD>(-1);
+ 
++// This build never writes to the Windows registry. Rights that allow creating,
++// changing or deleting keys are removed before a key is opened.
++constexpr REGSAM kRegistryWriteAccess =
++    KEY_SET_VALUE | KEY_CREATE_SUB_KEY | KEY_CREATE_LINK | DELETE | WRITE_DAC |
++    WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
++
++constexpr REGSAM ReadOnlyAccess(REGSAM access) {
++  const REGSAM read_only = access & ~kRegistryWriteAccess;
++  // Opening a key requires at least one right besides the WOW64 view flags.
++  return (read_only & ~kWow64AccessMask) ? read_only
++                                         : (read_only | KEY_QUERY_VALUE);
++}
++
+ // Returns true if `key` is a predefined registry handle.
+ bool IsPredefinedKey(HKEY key) {
+   // Predefined keys are sign-extended 32-bit values with the high bit set.
+@@ -165,10 +175,11 @@ LONG RegKey::CreateWithDisposition(HKEY rootkey,
+                                    REGSAM access) {
+   DCHECK(rootkey && subkey && access && disposition);
+   HKEY subhkey = nullptr;
++  // Open an existing key for reading instead of creating it.
+   LONG result =
+-      ::RegCreateKeyEx(rootkey, subkey, 0, nullptr, REG_OPTION_NON_VOLATILE,
+-                       access, nullptr, &subhkey, disposition);
++      ::RegOpenKeyEx(rootkey, subkey, 0, ReadOnlyAccess(access), &subhkey);
+   if (result == ERROR_SUCCESS) {
++    *disposition = REG_OPENED_EXISTING_KEY;
+     Close();
+     key_ = subhkey;
+     wow64access_ = access & kWow64AccessMask;
+@@ -195,9 +206,9 @@ LONG RegKey::CreateKey(const wchar_t* name, REGSAM access) {
+     NOTREACHED();
+   }
+   HKEY subkey = nullptr;
++  // Open an existing key for reading instead of creating it.
+   LONG result =
+-      ::RegCreateKeyEx(key_, name, 0, nullptr, REG_OPTION_NON_VOLATILE, access,
+-                       nullptr, &subkey, nullptr);
++      ::RegOpenKeyEx(key_, name, 0, ReadOnlyAccess(access), &subkey);
+   if (result == ERROR_SUCCESS) {
+     Close();
+     key_ = subkey;
+@@ -229,7 +240,8 @@ LONG RegKey::OpenKey(const wchar_t* relative_key_name, REGSAM access) {
+     NOTREACHED();
+   }
+   HKEY subkey = nullptr;
+-  LONG result = ::RegOpenKeyEx(key_, relative_key_name, 0, access, &subkey);
++  LONG result = ::RegOpenKeyEx(key_, relative_key_name, 0,
++                               ReadOnlyAccess(access), &subkey);
+ 
+   // We have to close the current opened key before replacing it with the new
+   // one.
+@@ -301,33 +313,11 @@ LONG RegKey::DeleteKey(const wchar_t* name, RecursiveDelete recursive) {
+     return ERROR_INVALID_HANDLE;
+   }
+ 
+-  // Verify the key exists before attempting delete to replicate previous
+-  // behavior.
+-  RegKey target_key;
+-  LONG result = target_key.Open(key_, name, REG_OPTION_OPEN_LINK,
+-                                wow64access_ | KEY_QUERY_VALUE | DELETE);
+-  if (result != ERROR_SUCCESS) {
+-    return result;
+-  }
+-
+-  if (recursive.value()) {
+-    target_key.Close();
+-    return RegDelRecurse(key_, name, wow64access_);
+-  }
+-
+-  // Next, try to delete the key if it is a symbolic link.
+-  if (auto deleted_link = target_key.DeleteIfLink(); deleted_link.has_value()) {
+-    return deleted_link.value();
+-  }
+-
+-  // It's not a symbolic link, so try to delete it without recursing.
+-  return ::RegDeleteKeyEx(target_key.key_, L"", wow64access_, 0);
++  return ERROR_ACCESS_DENIED;
+ }
+ 
+ LONG RegKey::DeleteValue(const wchar_t* value_name) {
+-  // `RegDeleteValue()` will return an error if `key_` is invalid.
+-  LONG result = RegDeleteValue(key_, value_name);
+-  return result;
++  return Valid() ? ERROR_ACCESS_DENIED : ERROR_INVALID_HANDLE;
+ }
+ 
+ LONG RegKey::ReadValueDW(const wchar_t* name, DWORD* out_value) const {
+@@ -480,10 +470,7 @@ LONG RegKey::WriteValue(const wchar_t* name,
+                         DWORD dtype) {
+   DCHECK(data || !dsize);
+ 
+-  LONG result =
+-      RegSetValueEx(key_, name, 0, dtype,
+-                    reinterpret_cast<LPBYTE>(const_cast<void*>(data)), dsize);
+-  return result;
++  return Valid() ? ERROR_ACCESS_DENIED : ERROR_INVALID_HANDLE;
+ }
+ 
+ bool RegKey::StartWatching(ChangeCallback callback) {
+@@ -506,7 +493,8 @@ LONG RegKey::Open(HKEY rootkey,
+   DCHECK(rootkey && subkey && access);
+   HKEY subhkey = nullptr;
+ 
+-  LONG result = ::RegOpenKeyEx(rootkey, subkey, options, access, &subhkey);
++  LONG result = ::RegOpenKeyEx(rootkey, subkey, options, ReadOnlyAccess(access),
++                               &subhkey);
+   if (result == ERROR_SUCCESS) {
+     Close();
+     key_ = subhkey;
+@@ -537,65 +525,12 @@ std::optional<LONG> RegKey::DeleteIfLink() {
+     return std::nullopt;  // Not a link.
+   }
+ 
+-  const NTSTATUS delete_result = ::NtDeleteKey(key_);
+-  if (delete_result == STATUS_SUCCESS) {
+-    return ERROR_SUCCESS;
+-  }
+-  using RtlNtStatusToDosErrorFunction = ULONG(WINAPI*)(NTSTATUS);
+-  static const RtlNtStatusToDosErrorFunction rtl_nt_status_to_dos_error =
+-      reinterpret_cast<RtlNtStatusToDosErrorFunction>(::GetProcAddress(
+-          ::GetModuleHandle(L"ntdll.dll"), "RtlNtStatusToDosError"));
+-  // The most common cause of failure is the presence of subkeys, which is
+-  // reported as `STATUS_CANNOT_DELETE` and maps to `ERROR_ACCESS_DENIED`.
+-  return rtl_nt_status_to_dos_error
+-             ? static_cast<LONG>(rtl_nt_status_to_dos_error(delete_result))
+-             : ERROR_ACCESS_DENIED;
++  return ERROR_ACCESS_DENIED;
+ }
+ 
+ // static
+ LONG RegKey::RegDelRecurse(HKEY root_key, const wchar_t* name, REGSAM access) {
+-  // First, open the key; taking care not to traverse symbolic links.
+-  RegKey target_key;
+-  LONG result = target_key.Open(
+-      root_key, name, REG_OPTION_OPEN_LINK,
+-      access | KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE | DELETE);
+-  if (result == ERROR_FILE_NOT_FOUND) {  // The key doesn't exist.
+-    return ERROR_SUCCESS;
+-  }
+-  if (result != ERROR_SUCCESS) {
+-    return result;
+-  }
+-
+-  // Next, try to delete the key if it is a symbolic link.
+-  if (auto deleted_link = target_key.DeleteIfLink(); deleted_link.has_value()) {
+-    return deleted_link.value();
+-  }
+-
+-  // It's not a symbolic link, so try to delete it without recursing.
+-  result = ::RegDeleteKeyEx(target_key.key_, L"", access, 0);
+-  if (result == ERROR_SUCCESS) {
+-    return result;
+-  }
+-
+-  // Enumerate the keys.
+-  const DWORD kMaxKeyNameLength = 256;  // Includes string terminator.
+-  auto subkey_buffer = base::HeapArray<wchar_t>::WithSize(kMaxKeyNameLength);
+-  while (true) {
+-    DWORD key_size = kMaxKeyNameLength;
+-    if (::RegEnumKeyEx(target_key.key_, 0, subkey_buffer.data(), &key_size,
+-                       nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) {
+-      break;
+-    }
+-    CHECK_LT(key_size, kMaxKeyNameLength);
+-    CHECK_EQ(subkey_buffer[key_size], L'\0');
+-    if (RegDelRecurse(target_key.key_, subkey_buffer.data(), access) !=
+-        ERROR_SUCCESS) {
+-      break;
+-    }
+-  }
+-
+-  // Try again to delete the key.
+-  return ::RegDeleteKeyEx(target_key.key_, L"", access, 0);
++  return ERROR_ACCESS_DENIED;
+ }
+ 
+ // RegistryValueIterator ------------------------------------------------------
+diff --git a/chrome/chrome_elf/nt_registry/nt_registry.cc b/chrome/chrome_elf/nt_registry/nt_registry.cc
+index 9ec853281..26fe26b06 100644
+--- a/chrome/chrome_elf/nt_registry/nt_registry.cc
++++ b/chrome/chrome_elf/nt_registry/nt_registry.cc
+@@ -561,8 +561,16 @@ NTSTATUS CreateKeyWrapper(const std::wstring& key_path,
+   InitializeObjectAttributes(&obj, &key_path_uni, OBJ_CASE_INSENSITIVE, NULL,
+                              nullptr);
+ 
+-  return ::NtCreateKey(out_handle, access, &obj, 0, nullptr,
+-                       REG_OPTION_NON_VOLATILE, create_or_open);
++  // This build never writes to the Windows registry, so open an existing key for
++  // reading instead of creating it.
++  constexpr ACCESS_MASK kWriteAccess =
++      KEY_SET_VALUE | KEY_CREATE_SUB_KEY | KEY_CREATE_LINK | DELETE |
++      WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
++  if (create_or_open) {
++    *create_or_open = REG_OPENED_EXISTING_KEY;
++  }
++  return ::NtOpenKeyEx(out_handle, (access & ~kWriteAccess) | KEY_QUERY_VALUE,
++                       &obj, 0);
+ }
+ 
+ }  // namespace
+@@ -642,12 +650,6 @@ bool CreateRegKey(ROOT_KEY root,
+     }
+   }
+ 
+-  if (!success) {
+-    // Delete any subkeys created.
+-    for (HANDLE handle : rollback) {
+-      ::NtDeleteKey(handle);
+-    }
+-  }
+   for (HANDLE handle : rollback) {
+     // Close the rollback handles, on success or failure.
+     ::NtClose(handle);
+@@ -711,12 +713,8 @@ bool OpenRegKey(ROOT_KEY root,
+ }
+ 
+ bool DeleteRegKey(HANDLE key) {
+-  if (!g_initialized && !InitNativeRegApi())
+-    return false;
+-
+-  NTSTATUS status = ::NtDeleteKey(key);
+-
+-  return NT_SUCCESS(status);
++  // This build never writes to the Windows registry.
++  return false;
+ }
+ 
+ // wrapper function
+@@ -932,20 +930,7 @@ bool SetRegKeyValue(HANDLE key,
+                     ULONG type,
+                     const BYTE* data,
+                     DWORD data_size) {
+-  if (!g_initialized && !InitNativeRegApi())
+-    return false;
+-
+-  NTSTATUS ntstatus = STATUS_UNSUCCESSFUL;
+-  UNICODE_STRING value_uni = {};
+-  ::RtlInitUnicodeString(&value_uni, value_name);
+-
+-  BYTE* non_const_data = const_cast<BYTE*>(data);
+-  ntstatus =
+-      ::NtSetValueKey(key, &value_uni, 0, type, non_const_data, data_size);
+-
+-  if (NT_SUCCESS(ntstatus))
+-    return true;
+-
++  // This build never writes to the Windows registry.
+   return false;
+ }
+ 
+diff --git a/chrome/chrome_elf/third_party_dlls/beacon.cc b/chrome/chrome_elf/third_party_dlls/beacon.cc
+index d5617acde..168303427 100644
+--- a/chrome/chrome_elf/third_party_dlls/beacon.cc
++++ b/chrome/chrome_elf/third_party_dlls/beacon.cc
+@@ -4,95 +4,15 @@
+ 
+ #include "chrome/chrome_elf/third_party_dlls/beacon.h"
+ 
+-#include "chrome/chrome_elf/blocklist_constants.h"
+-#include "chrome/chrome_elf/nt_registry/nt_registry.h"
+-#include "chrome/install_static/install_util.h"
+-
+ namespace third_party_dlls {
+ 
++// The beacon normally counts failed starts in the registry. This build never
++// writes there, so the protection against injected DLLs is always set up.
+ bool LeaveSetupBeacon() {
+-  HANDLE key_handle = INVALID_HANDLE_VALUE;
+-
+-  if (!nt::CreateRegKey(nt::HKCU,
+-                        install_static::GetRegistryPath()
+-                            .append(blocklist::kRegistryBeaconKeyName)
+-                            .c_str(),
+-                        KEY_QUERY_VALUE | KEY_SET_VALUE, &key_handle)) {
+-    return false;
+-  }
+-
+-  DWORD blocking_state = blocklist::BLOCKLIST_STATE_MAX;
+-  if (!nt::QueryRegValueDWORD(key_handle, blocklist::kBeaconState,
+-                              &blocking_state) ||
+-      blocking_state == blocklist::BLOCKLIST_DISABLED) {
+-    nt::CloseRegKey(key_handle);
+-    return false;
+-  }
+-
+-  // Handle attempt count.
+-  // Only return true if BL is enabled and succeeded on previous run.
+-  bool success = false;
+-  if (blocking_state == blocklist::BLOCKLIST_ENABLED) {
+-    // If the blocking was successfully initialized on the previous run, reset
+-    // the failure counter. Then update the beacon state.
+-    if (nt::SetRegValueDWORD(key_handle, blocklist::kBeaconAttemptCount,
+-                             static_cast<DWORD>(0))) {
+-      if (nt::SetRegValueDWORD(key_handle, blocklist::kBeaconState,
+-                               blocklist::BLOCKLIST_SETUP_RUNNING))
+-        success = true;
+-    }
+-  } else {
+-    // Some part of the blocking setup failed last time. If this has occurred
+-    // blocklist::kBeaconMaxAttempts times in a row, we switch the state to
+-    // failed and skip setting up the blocking.
+-    DWORD attempt_count = 0;
+-
+-    nt::QueryRegValueDWORD(key_handle, blocklist::kBeaconAttemptCount,
+-                           &attempt_count);
+-    ++attempt_count;
+-    nt::SetRegValueDWORD(key_handle, blocklist::kBeaconAttemptCount,
+-                         attempt_count);
+-
+-    if (attempt_count >= blocklist::kBeaconMaxAttempts) {
+-      blocking_state = blocklist::BLOCKLIST_SETUP_FAILED;
+-      nt::SetRegValueDWORD(key_handle, blocklist::kBeaconState, blocking_state);
+-    }
+-  }
+-
+-  nt::CloseRegKey(key_handle);
+-  return success;
++  return true;
+ }
+ 
+ bool ResetBeacon() {
+-  HANDLE key_handle = INVALID_HANDLE_VALUE;
+-
+-  if (!nt::CreateRegKey(nt::HKCU,
+-                        install_static::GetRegistryPath()
+-                            .append(blocklist::kRegistryBeaconKeyName)
+-                            .c_str(),
+-                        KEY_QUERY_VALUE | KEY_SET_VALUE, &key_handle)) {
+-    return false;
+-  }
+-
+-  DWORD blocking_state = blocklist::BLOCKLIST_STATE_MAX;
+-  if (!nt::QueryRegValueDWORD(key_handle, blocklist::kBeaconState,
+-                              &blocking_state)) {
+-    nt::CloseRegKey(key_handle);
+-    return false;
+-  }
+-
+-  // Reaching this point with the setup running state means the setup did not
+-  // crash, so we reset to enabled.  Any other state indicates that setup was
+-  // skipped; in that case we leave the state alone for later recording.
+-  if (blocking_state == blocklist::BLOCKLIST_SETUP_RUNNING) {
+-    if (!nt::SetRegValueDWORD(key_handle, blocklist::kBeaconState,
+-                              blocklist::BLOCKLIST_ENABLED)) {
+-      nt::CloseRegKey(key_handle);
+-      return false;
+-    }
+-  }
+-
+-  nt::CloseRegKey(key_handle);
+   return true;
+ }
+ 

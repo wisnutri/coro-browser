@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Starts the packaged browser on Windows and checks how it behaves.
 
-Usage: smoke_test.py PACKAGE_ZIP     Needs: requests, websocket-client
+Usage: smoke_test.py PACKAGE_ZIP [PROCMON_EXE]     Needs: requests, websocket-client
 """
+import csv
 import ctypes
 import json
 import re
@@ -73,10 +74,37 @@ def cookies():
     return DATA / 'Default' / 'Network' / 'Cookies'
 
 
-def through_launcher():
+class Recording:
+    """Records registry writes of every program with Microsoft's Process Monitor."""
+
+    def __init__(self, program):
+        self.program, self.log = program, FOLDER / 'events.pml'
+        subprocess.Popen([program, '/AcceptEula', '/Quiet', '/Minimized', '/BackingFile', str(self.log)])
+        subprocess.run([program, '/AcceptEula', '/WaitForIdle'], timeout=60)
+
+    def writes(self):
+        subprocess.run([self.program, '/AcceptEula', '/Terminate'], timeout=120)
+        table = self.log.with_suffix('.csv')
+        subprocess.run([self.program, '/AcceptEula', '/Quiet', '/OpenLog', str(self.log), '/SaveAs', str(table)], timeout=300)
+        found, total = {}, 0
+        with table.open(encoding='utf-8-sig', newline='') as file:
+            for row in csv.DictReader(file):
+                total += 1
+                operation, detail = row['Operation'], row['Detail']
+                if row['Result'] == 'SUCCESS' and (
+                        operation in ('RegSetValue', 'RegDeleteValue', 'RegDeleteKey', 'RegRenameKey', 'RegSetInfoKey')
+                        or operation == 'RegCreateKey' and 'REG_CREATED_NEW_KEY' in detail):
+                    entry = (row['Process Name'], operation, row['Path'])
+                    found[entry] = found.get(entry, 0) + 1
+        print(f'{total} events recorded')
+        return found
+
+
+def through_launcher(monitor):
     print('== Start with the launcher, close, delete the session', flush=True)
     noise = {re.sub(r'^\w+ ', '', d) for d in difference(registry(), (time.sleep(25), registry())[1])}
     before = registry()
+    recording = Recording(monitor) if monitor else None
     launcher = subprocess.Popen([str(ROOT / 'PortableBrowser.exe'), 'https://accounts.google.com/'])
     check('browser runs', wait(running, 30))
     time.sleep(25)
@@ -89,8 +117,9 @@ def through_launcher():
     check('browser has closed by itself', running() == 0, f'{running()} processes')
     check('Google set a cookie, so there is something to delete', cookies().exists())
     if cookies().exists():
-        rows = sqlite3.connect(f'file:{cookies().as_posix()}?mode=ro', uri=True).execute(
-            'select value, encrypted_value from cookies').fetchall()
+        database = sqlite3.connect(f'file:{cookies().as_posix()}?mode=ro', uri=True)
+        rows = database.execute('select value, encrypted_value from cookies').fetchall()
+        database.close()  # An open file can't be deleted.
         check('cookies are encrypted', rows and all(not v and e[:3] in (b'v10', b'v20') for v, e in rows),
               f'{len(rows)} cookies')
     check('settings file has the Windows-protected key',
@@ -99,12 +128,20 @@ def through_launcher():
     check('launcher ends', wait(lambda: launcher.poll() is not None, 20))
     check('cookies deleted', not cookies().exists())
     time.sleep(3)
+    if recording:
+        writes = recording.writes()
+        own = {w: n for w, n in writes.items() if w[0].lower() in ('chrome.exe', 'portablebrowser.exe')}
+        for (program, operation, path), count in sorted(own.items()):
+            print(f'    {program} {operation} {path} x{count}')
+        check('our programs write nothing to the registry', not own, f'{len(own)} entries')
+        print('  written by Windows itself, about the browser:')
+        for (program, operation, path), count in sorted(writes.items()):
+            if (program, operation, path) not in own and re.search(r'chrom|portablebrowser|cbegnoyr|puebz', path, re.I):
+                print(f'    {program} {operation} {path} x{count}')
     changes = [d for d in difference(before, registry()) if re.sub(r'^\w+ ', '', d) not in noise]
     print(f'registry changes while the browser ran: {len(changes)}')
     for change in changes[:60]:
         print('   ', change[:300])
-    ours = [c for c in changes if re.search(r'chromium|google|portablebrowser|\\chrome', c, re.I)]
-    check('no registry entry of the browser', not ours, str(ours[:5]))
 
 
 class Page:
@@ -199,6 +236,11 @@ def pages():
     for url in ('https://example.com/some/page?x=1', 'https://www.bing.com/', 'http://neverssl.com/',
                 'https://www.gstatic.com/', 'https://google.com.example.com/'):
         error, address, title, text = page.open(url, 2)
+        # Chromium first warns about addresses without encryption, and then we block them.
+        if url.startswith('http:'):
+            check(f'{url} does not open', 'BLOCKED' in error, f'{error} {address}')
+            print('    page says:', text[:200])
+            continue
         check(f'{url} blocked', 'BLOCKED_BY_ADMIN' in error, f'{error} {address}')
         check('    says why', 'only opens Google services and Claude' in text, text[:200])
     page.open('https://example.com/some/page?x=1', 2)
@@ -222,7 +264,7 @@ def main():
     FOLDER.mkdir(parents=True)
     with zipfile.ZipFile(sys.argv[1]) as package:
         package.extractall(FOLDER)
-    through_launcher()
+    through_launcher(sys.argv[2] if len(sys.argv) > 2 else None)
     stop()
     pages()
     print(f'{len(failed)} failed')

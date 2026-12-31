@@ -94,29 +94,4 @@ jobs:
       finished: ${{ needs.build-15.outputs.finished }}
   package:
     needs: build-16
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Stop if the build did not finish
-        if: needs.build-16.outputs.finished != 'true'
-        run: exit 1
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: chromium
-          path: chromium
-      - name: Install tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends g++-mingw-w64-x86-64-posix
-          pip install --break-system-packages pefile==2024.8.26
-      - name: Build the launcher
-        run: launcher/build.sh out
-      - name: Package
-        run: python3 scripts/package.py chromium/ungoogled-chromium_*_windows_x64.zip out/PortableBrowser.exe dist
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: PortableBrowser
-          path: dist/
-          if-no-files-found: error
+    uses: ./.github/workflows/package.yml

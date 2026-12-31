@@ -1,0 +1,18 @@
+# Remove the last direct registry write from chrome.dll. It is installer code that
+# restores a deleted key, and the linker includes it in the browser.
+
+diff --git a/chrome/installer/util/registry_key_backup.cc b/chrome/installer/util/registry_key_backup.cc
+index 5018303ed..ae8c4b1c9 100644
+--- a/chrome/installer/util/registry_key_backup.cc
++++ b/chrome/installer/util/registry_key_backup.cc
+@@ -240,8 +240,8 @@ bool RegistryKeyBackup::KeyData::WriteTo(RegKey* key) const {
+   for (std::vector<ValueData>::const_iterator it = values_.begin();
+        it != values_.end(); ++it) {
+     const ValueData& value = *it;
+-    result = RegSetValueEx(key->Handle(), value.name(), 0, value.type(),
+-                           value.data(), value.data_len());
++    // Never writes to the registry.
++    result = ERROR_ACCESS_DENIED;
+     if (result != ERROR_SUCCESS) {
+       LOG(ERROR) << "Failed writing value \"" << value.name_str()
+                  << "\", result: " << result;

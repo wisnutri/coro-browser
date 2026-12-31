@@ -1,0 +1,89 @@
+# Finishes the browser from an earlier build instead of starting again. Use it
+# after a small fix: the build only repeats the steps that the fix touches.
+name: resume
+on:
+  workflow_dispatch:
+    inputs:
+      run:
+        description: Number of the earlier build run (its files are kept for 4 days)
+        required: true
+      patch:
+        description: File in patches/ that the earlier build did not have yet
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: build
+
+jobs:
+  check:
+    uses: ./.github/workflows/check.yml
+
+  build:
+    needs: check
+    runs-on: windows-2022
+    env:
+      RUN: ${{ inputs.run }}
+      PATCH: ${{ inputs.patch }}
+    steps:
+      - name: Get our files
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ours
+          persist-credentials: false
+      - name: Read the upstream version and keep our files aside
+        id: upstream
+        shell: bash
+        run: |
+          echo "commit=$(tr -d '\r\n' < ours/upstream.txt)" >> "$GITHUB_OUTPUT"
+          test -f "ours/patches/$(basename "$PATCH")"
+          mv ours "$RUNNER_TEMP/ours"
+      - name: Get ungoogled-chromium-windows
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ungoogled-software/ungoogled-chromium-windows
+          ref: ${{ steps.upstream.outputs.commit }}
+          submodules: recursive
+          persist-credentials: false
+      - name: Add our patches
+        shell: bash
+        run: python "$RUNNER_TEMP/ours/scripts/apply.py" .
+      - name: Prepare
+        uses: ./.github/actions/prepare
+      - name: Get the earlier build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: build-artifact
+          path: C:\ungoogled-chromium-windows\build
+          run-id: ${{ inputs.run }}
+          github-token: ${{ github.token }}
+      - name: Unpack it
+        shell: pwsh
+        working-directory: C:\ungoogled-chromium-windows\build
+        run: |
+          7z x artifacts.zip -y -bso0
+          if ($LASTEXITCODE) { exit 1 }
+          Remove-Item artifacts.zip
+      - name: Add the new patch
+        shell: bash
+        run: |
+          cd /c/ungoogled-chromium-windows/build/src
+          patch -p1 --ignore-whitespace --no-backup-if-mismatch --forward \
+            -i "$(cygpath -u "$RUNNER_TEMP")/ours/patches/$(basename "$PATCH")"
+      - name: Build
+        id: build
+        uses: ./.github/actions/stage
+        with:
+          finished: false
+          from_artifact: false
+      - name: Stop if the build did not finish
+        if: steps.build.outputs.finished != 'true'
+        shell: bash
+        run: exit 1
+
+  package:
+    needs: build
+    uses: ./.github/workflows/package.yml

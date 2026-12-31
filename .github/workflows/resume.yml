@@ -7,8 +7,8 @@ on:
       run:
         description: Number of the earlier build run (its files are kept for 4 days)
         required: true
-      patch:
-        description: File in patches/ that the earlier build did not have yet
+      patches:
+        description: Files in patches/ that the earlier build did not have yet, with spaces between them
         required: true
 
 permissions:
@@ -27,7 +27,7 @@ jobs:
     runs-on: windows-2022
     env:
       RUN: ${{ inputs.run }}
-      PATCH: ${{ inputs.patch }}
+      PATCHES: ${{ inputs.patches }}
     steps:
       - name: Get our files
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -39,7 +39,7 @@ jobs:
         shell: bash
         run: |
           echo "commit=$(tr -d '\r\n' < ours/upstream.txt)" >> "$GITHUB_OUTPUT"
-          test -f "ours/patches/$(basename "$PATCH")"
+          for name in $PATCHES; do test -f "ours/patches/$name"; done
           mv ours "$RUNNER_TEMP/ours"
       - name: Get ungoogled-chromium-windows
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -67,12 +67,14 @@ jobs:
           7z x artifacts.zip -y -bso0
           if ($LASTEXITCODE) { exit 1 }
           Remove-Item artifacts.zip
-      - name: Add the new patch
+      - name: Add the new patches
         shell: bash
         run: |
           cd /c/ungoogled-chromium-windows/build/src
-          patch -p1 --ignore-whitespace --no-backup-if-mismatch --forward \
-            -i "$(cygpath -u "$RUNNER_TEMP")/ours/patches/$(basename "$PATCH")"
+          for name in $PATCHES; do
+            patch -p1 --ignore-whitespace --no-backup-if-mismatch --forward \
+              -i "$(cygpath -u "$RUNNER_TEMP")/ours/patches/$name"
+          done
       - name: Build
         id: build
         uses: ./.github/actions/stage

@@ -3,7 +3,7 @@
 A portable Chromium for Windows 11 that only opens Google services (with
 Gemini) and Claude. It is
 [ungoogled-chromium](https://github.com/ungoogled-software/ungoogled-chromium-windows)
-with two patches and a small launcher.
+with a few patches and a small launcher.
 
 - No installer. Extract the folder inside your user folder and start
   `PortableBrowser.exe`. All data stays in the `data` folder next to it.
@@ -16,7 +16,7 @@ with two patches and a small launcher.
 
 | Path | Content |
 | --- | --- |
-| `patches/` | The changes to Chromium: no registry writes, and the site filter |
+| `patches/` | The changes to Chromium: no registry writes, no jump list, and the site filter |
 | `launcher/` | `PortableBrowser.exe` and its tests |
 | `config/allowed-sites.txt` | The list of sites that ships with the browser |
 | `scripts/` | Adds the patches to upstream, checks them, and makes the package |

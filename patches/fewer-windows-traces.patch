@@ -1,0 +1,38 @@
+# Turn off two Windows features that leave entries in the registry: the jump list
+# on the taskbar button, and the old way to list cameras.
+
+diff --git a/chrome/browser/win/jumplist_updater.cc b/chrome/browser/win/jumplist_updater.cc
+index 76ef7c140..b1cdd5834 100644
+--- a/chrome/browser/win/jumplist_updater.cc
++++ b/chrome/browser/win/jumplist_updater.cc
+@@ -111,9 +111,9 @@ JumpListUpdater::~JumpListUpdater() = default;
+ 
+ // static
+ bool JumpListUpdater::IsEnabled() {
+-  // Do not create custom JumpLists in tests. See http://crbug.com/40372575.
+-  return !base::CommandLine::ForCurrentProcess()->HasSwitch(
+-      switches::kTestType);
++  // Windows keeps a jump list, with recently closed pages, outside the browser's
++  // own folder and registers it in the registry.
++  return false;
+ }
+ 
+ bool JumpListUpdater::BeginUpdate() {
+diff --git a/media/capture/video/win/video_capture_device_factory_win.cc b/media/capture/video/win/video_capture_device_factory_win.cc
+index f46bc3af2..a9f564f2c 100644
+--- a/media/capture/video/win/video_capture_device_factory_win.cc
++++ b/media/capture/video/win/video_capture_device_factory_win.cc
+@@ -694,6 +694,13 @@ bool VideoCaptureDeviceFactoryWin::CreateDeviceEnumMonikerDirectShow(
+   DCHECK(enum_moniker);
+   DCHECK(!*enum_moniker);
+ 
++  // DirectShow writes to the registry when it lists cameras. Media Foundation
++  // finds all cameras except old virtual ones.
++  constexpr bool kUseDirectShow = false;
++  if (!kUseDirectShow) {
++    return false;
++  }
++
+   // Mitigate the issues caused by loading DLLs on a background thread
+   // (http://crbug/973868).
+   SCOPED_MAY_LOAD_LIBRARY_AT_BACKGROUND_PRIORITY();

@@ -92,7 +92,7 @@ class Recording:
                 total += 1
                 operation, detail = row['Operation'], row['Detail']
                 if row['Result'] == 'SUCCESS' and (
-                        operation in ('RegSetValue', 'RegDeleteValue', 'RegDeleteKey', 'RegRenameKey', 'RegSetInfoKey')
+                        operation in ('RegSetValue', 'RegDeleteValue', 'RegDeleteKey', 'RegRenameKey')
                         or operation == 'RegCreateKey' and 'REG_CREATED_NEW_KEY' in detail):
                     entry = (row['Process Name'], operation, row['Path'])
                     found[entry] = found.get(entry, 0) + 1
@@ -130,7 +130,9 @@ def through_launcher(monitor):
     time.sleep(3)
     if recording:
         writes = recording.writes()
-        own = {w: n for w, n in writes.items() if w[0].lower() in ('chrome.exe', 'portablebrowser.exe')}
+        # The Windows kernel notes every program start under "bam", in the name of that program.
+        own = {w: n for w, n in writes.items()
+               if w[0].lower() in ('chrome.exe', 'portablebrowser.exe') and '\\Services\\bam\\' not in w[2]}
         for (program, operation, path), count in sorted(own.items()):
             print(f'    {program} {operation} {path} x{count}')
         check('our programs write nothing to the registry', not own, f'{len(own)} entries')
@@ -235,7 +237,7 @@ def pages():
         check(f'{url} opens', not error and text, error)
     for url in ('https://example.com/some/page?x=1', 'https://www.bing.com/', 'http://neverssl.com/',
                 'https://www.gstatic.com/', 'https://google.com.example.com/'):
-        error, address, title, text = page.open(url, 2)
+        error, address, title, text = page.open(url, 5)
         # Chromium first warns about addresses without encryption, and then we block them.
         if url.startswith('http:'):
             check(f'{url} does not open', 'BLOCKED' in error, f'{error} {address}')

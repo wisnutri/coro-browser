@@ -1,0 +1,25 @@
+name: trace
+on:
+  push:
+    branches: [trace-registry-write]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  trace:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: chromium
+          path: chromium
+          run-id: 52669995187
+          github-token: ${{ github.token }}
+      - run: |
+          pip install --break-system-packages pefile==2024.8.26 capstone numpy
+          unzip -q chromium/ungoogled-chromium_*_windows_x64.zip -d x
+          python3 scripts/find_callers.py "$(find x -name chrome.dll)" RegSetValueExW

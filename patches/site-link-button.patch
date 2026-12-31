@@ -1,8 +1,9 @@
 # Show the button of site-filter.patch that copies the link. Chromium hides the
-# error code on this page, so the button needs a value of its own.
+# error code on this page, and the page does not know its own address, so the
+# browser passes the address to it.
 
 diff --git a/components/error_page/common/localized_error.cc b/components/error_page/common/localized_error.cc
-index 9f261d6..700d1ce 100644
+index 9f261d6..836db8c 100644
 --- a/components/error_page/common/localized_error.cc
 +++ b/components/error_page/common/localized_error.cc
 @@ -1118,6 +1118,9 @@ LocalizedError::PageState LocalizedError::GetPageState(
@@ -10,13 +11,13 @@ index 9f261d6..700d1ce 100644
        error_code_string =
            base::ASCIIToUTF16(net::ErrorToShortString(error_code));
 +    } else {
-+      // Shows the button that copies the address.
-+      result.strings.Set("copyLink", "Copy link");
++      // Shows the button that copies this address.
++      result.strings.Set("copyLink", failed_url.spec());
      }
    } else if (error_domain == Error::kHttpErrorDomain) {
      error_code_string = base::ASCIIToUTF16(HttpErrorCodeToString(error_code));
 diff --git a/components/neterror/resources/neterror.ts b/components/neterror/resources/neterror.ts
-index c2c0141..12b5db0 100644
+index c2c0141..6e730ed 100644
 --- a/components/neterror/resources/neterror.ts
 +++ b/components/neterror/resources/neterror.ts
 @@ -43,6 +43,7 @@ interface TemplateData {
@@ -27,7 +28,21 @@ index c2c0141..12b5db0 100644
    details?: string;
    hideDetails?: string;
    suggestionsDetails?: Array<{header: string, body: string}>;
-@@ -360,10 +361,10 @@ function getHtml(data: TemplateData, showingDetails: boolean) {
+@@ -266,12 +267,11 @@ function updateInitialInstruction(data: TemplateData) {
+   }
+ }
+ 
+-// The address of an error page is the address that failed to load.
+ function copyLinkClick(e: Event) {
+   const button = e.currentTarget as HTMLButtonElement;
+   const onCopy = (event: ClipboardEvent) => {
+     event.preventDefault();
+-    event.clipboardData!.setData('text/plain', document.URL);
++    event.clipboardData!.setData('text/plain', lastData!.copyLink!);
+     button.textContent = 'Link copied';
+   };
+   document.addEventListener('copy', onCopy);
+@@ -360,7 +360,7 @@ function getHtml(data: TemplateData, showingDetails: boolean) {
              </button>
            ` : ''}
          </div>
@@ -35,8 +50,4 @@ index c2c0141..12b5db0 100644
 +        ${data.copyLink ? html`
            <button id="copy-link-button" class="blue-button text-button"
                @click="${copyLinkClick}">
--            Copy link
-+            ${data.copyLink}
-           </button>
-         ` : ''}
-         ${shouldShowDetailsButton(data) ? html`
+             Copy link

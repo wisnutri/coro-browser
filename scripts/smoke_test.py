@@ -135,7 +135,12 @@ def through_launcher(monitor):
                if w[0].lower() in ('chrome.exe', 'portablebrowser.exe') and '\\Services\\bam\\' not in w[2]}
         for (program, operation, path), count in sorted(own.items()):
             print(f'    {program} {operation} {path} x{count}')
-        check('our programs write nothing to the registry', not own, f'{len(own)} entries')
+        # Windows libraries write these in every program that uses them: system
+        # notices, Microsoft's own feature tests, and a refresh of the zone settings.
+        known = ('\\Windows NT\\CurrentVersion\\Notifications\\Data\\', '\\Software\\Microsoft\\TIP\\',
+                 '\\Internet Settings\\ZoneMap\\')
+        new = [w for w in own if not any(k in w[2] for k in known)]
+        check('no registry writes except the known ones of Windows libraries', not new, f'{len(new)} entries')
         print('  written by Windows itself, about the browser:')
         for (program, operation, path), count in sorted(writes.items()):
             if (program, operation, path) not in own and re.search(r'chrom|portablebrowser|cbegnoyr|puebz', path, re.I):

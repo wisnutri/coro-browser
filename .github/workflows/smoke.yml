@@ -1,0 +1,33 @@
+# Starts a finished package on Windows and checks how it behaves.
+name: smoke
+on:
+  workflow_dispatch:
+    inputs:
+      run:
+        description: Number of the run that made the package
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  smoke:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: PortableBrowser
+          path: package
+          run-id: ${{ inputs.run }}
+          github-token: ${{ github.token }}
+      - shell: bash
+        env:
+          PYTHONIOENCODING: utf-8
+        run: |
+          python -m pip install -q requests websocket-client
+          python scripts/smoke_test.py package/PortableBrowser-*.zip
